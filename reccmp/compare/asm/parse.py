@@ -7,8 +7,10 @@ so that virtual addresses are replaced by symbol name or a generic
 placeholder string."""
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+from enum import Enum
 from functools import cache
+from typing import NamedTuple, Protocol
 from typing_extensions import Buffer
 from .const import JUMP_MNEMONICS, SINGLE_OPERAND_INSTS
 from .instgen import DisasmLiteTuple, InstructGen, SectionType
@@ -23,10 +25,39 @@ displace_replace_regex = re.compile(r"(?<= )(0x[0-9a-f]+)(?=\])")
 # For matching an immediate value operand
 immediate_replace_regex = re.compile(r"(?<=, )(0x[0-9a-f]+)")
 
+# Any number, to reduce an instruction to its shape
+hex_regex = re.compile(r"0x[0-9a-f]+")
+
 # Size in bytes of a near JMP with a 32-bit relative displacement (opcode 0xE9).
 # A tail call uses this encoding; a jump inside the function usually fits in the
 # 2-byte short form.
 TAIL_CALL_JMP_SIZE = 5
+
+
+class FixupLookupProtocol(Protocol):
+    def __call__(self, addr: int, size: int, /) -> Collection[int]:
+        """The values that the image's relocation table patches inside the
+        `size` bytes of code at `addr`: the addresses that instruction holds."""
+
+
+class OperandKind(Enum):
+    MEMORY = "mem"
+    """An absolute memory operand, `[0x1234]`. Always an address."""
+    DISPLACEMENT = "disp"
+    """The displacement of a memory operand with a register, `[eax + 0x1234]`."""
+    IMMEDIATE = "imm"
+    """A bare number: `push 0x1234` or `mov eax, 0x1234`."""
+
+
+class Operand(NamedTuple):
+    """One number in an instruction and what we printed for it."""
+
+    value: int
+    text: str
+    kind: OperandKind
+    numbered: bool
+    """True if the operand used up a placeholder number, whether or not it
+    printed a placeholder. See `ParseAsm._next_placeholder`."""
 
 
 @cache
@@ -40,15 +71,21 @@ def from_hex(string: str) -> int | None:
 
 
 class ParseAsm:
+    # pylint: disable=too-many-instance-attributes
     def __init__(
         self,
         addr_test: AddrTestProtocol | None = None,
         name_lookup: NameReplacementProtocol | None = None,
         is_32bit: bool = True,
+        fixups: FixupLookupProtocol | None = None,
     ) -> None:
         self.addr_test = addr_test
         self.name_lookup = name_lookup
         self.is_32bit = is_32bit
+        # Only for an image with a relocation table: the values in an
+        # instruction that the loader patches. Those, and only those, are
+        # addresses.
+        self.fixups = fixups
 
         self.replacements: dict[int, str] = {}
         self.indirect_replacements: dict[int, str] = {}
@@ -60,16 +97,25 @@ class ParseAsm:
         # operand text used for it. These are the tail calls: a JMP to another
         # function in place of a CALL followed by a RET.
         self.jump_targets: dict[int, str] = {}
-        # Every value we weighed up as a possible address, whether or not we
-        # went on to replace it. Comparing these between the two binaries is
-        # what tells a constant apart from an address: see `shared_constants`.
-        self.tested_values: set[int] = set()
-        # Of those, the ones we replaced without being able to name the entity
-        # they start, so the evidence that they are addresses is only that they
-        # fall somewhere inside something we know about.
-        self.uncertain_values: set[int] = set()
-        # Values to leave alone because we have decided they are constants.
+        # For each line of the last parse: the instruction with every number
+        # masked out, and the numbers in it that could be an address. Lining
+        # up the lines of the two binaries by their skeletons pairs each
+        # number with the one in the same place on the other side, which is
+        # what tells an address from a constant. See `pairing.py`.
+        self.skeletons: list[str] = []
+        self.operands: list[tuple[Operand, ...]] = []
+        self._line_operands: list[Operand] = []
+        # Every value that has used up a placeholder number so far, keyed as
+        # ("d", addr) for a direct and ("i", addr) for an indirect reference.
+        self._numbered: set[tuple[str, int]] = set()
+        # The addresses in the current instruction according to the
+        # relocation table, or None if the image has no relocation table.
+        self._inst_fixups: Collection[int] | None = None
+        # What the comparison with the other binary decided about particular
+        # values. Each applies to the one parse it was given to.
         self.constant_veto: frozenset[int] = frozenset()
+        self.label_override: Mapping[int, str] = {}
+        self.reserve_number: frozenset[int] = frozenset()
         self.number_placeholders = True
 
     def reset(self):
@@ -77,8 +123,11 @@ class ParseAsm:
         self.indirect_replacements = {}
         self.call_targets = {}
         self.jump_targets = {}
-        self.tested_values = set()
-        self.uncertain_values = set()
+        self.skeletons = []
+        self.operands = []
+        self._line_operands = []
+        self._numbered = set()
+        self._inst_fixups = None
 
     def replacement_names(self) -> set[str]:
         """Every name or placeholder substituted into the asm of the last parse."""
@@ -87,7 +136,19 @@ class ParseAsm:
         )
 
     def is_addr(self, value: int) -> bool:
-        """Wrapper for user-provided address test"""
+        """Is this number in the current instruction an address?
+
+        A relocation table settles it: the loader patches every address in the
+        code, so a value is an address if and only if a fixup in this
+        instruction carries it. Whether it merely falls inside the image, or
+        inside something we know about, is then beside the point.
+
+        Without one we fall back to the user-provided address test, which can
+        only ask whether we know of something at that address. The comparison
+        with the other binary makes up for that weaker evidence afterwards."""
+        if self._inst_fixups is not None:
+            return value in self._inst_fixups
+
         if callable(self.addr_test):
             return self.addr_test(value)
 
@@ -105,8 +166,13 @@ class ParseAsm:
     def _next_placeholder(self) -> str:
         """The placeholder number corresponds to the number of addresses we have
         already replaced. This is so the number will be consistent across the diff
-        if we can replace some symbols with actual names in recomp but not orig."""
-        number = len(self.replacements) + len(self.indirect_replacements) + 1
+        if we can replace some symbols with actual names in recomp but not orig.
+
+        A value in `reserve_number` uses up a number although we print it as a
+        number: the other binary took the value in its place for an address,
+        and if only that side counted it, every later placeholder would be
+        numbered one higher there and differ for no reason."""
+        number = len(self._numbered) + 1
         return f"<OFFSET{number}>" if self.number_placeholders else "<OFFSET>"
 
     def replace(self, addr: int, exact: bool = False) -> str:
@@ -114,89 +180,88 @@ class ParseAsm:
         if addr in self.replacements:
             return self.replacements[addr]
 
-        if (name := self.lookup(addr, exact=exact)) is not None:
-            self.replacements[addr] = name
-            return name
+        name = self.label_override.get(addr)
+        if name is None:
+            name = self.lookup(addr, exact=exact)
+        if name is None:
+            name = self._next_placeholder()
 
-        placeholder = self._next_placeholder()
-        self.replacements[addr] = placeholder
-        return placeholder
+        self._numbered.add(("d", addr))
+        self.replacements[addr] = name
+        return name
 
-    def address_operand(self, value: int) -> str | None:
-        """A replacement for an operand we think holds the address `value`, or
-        None if we have decided the value is a constant.
+    def keep_number(self, value: int) -> str:
+        """The text for a value we have decided is not an address."""
+        if value in self.reserve_number:
+            self._numbered.add(("d", value))
 
-        Unlike a pointer in a memory operand, a bare number in the code can
-        just as easily be an integer the program works with. We only have a
-        name for the thing it would point at, which is weak evidence: a large
-        struct or a function covers a wide range of addresses, and any constant
-        that happens to land inside one looks like a pointer into it. So record
-        how sure we are, for `shared_constants` to settle.
-
-        The caller records the value in `tested_values` first, because a value
-        this side does *not* take for an address is exactly the evidence the
-        other side needs.
-        """
-        if value in self.constant_veto:
-            return None
-
-        # Naming the exact start of an entity is good evidence. Landing inside
-        # one, or not being able to name it at all, is not.
-        if self.lookup(value, exact=True) is None:
-            self.uncertain_values.add(value)
-
-        return self.replace(value)
+        return hex(value)
 
     def indirect_replace(self, addr: int) -> str:
         if addr in self.indirect_replacements:
             return self.indirect_replacements[addr]
 
-        if (name := self.lookup(addr, exact=True, indirect=True)) is not None:
-            self.indirect_replacements[addr] = name
-            return name
+        name = self.lookup(addr, exact=True, indirect=True)
+        if name is None:
+            name = self._next_placeholder()
 
-        placeholder = self._next_placeholder()
-        self.indirect_replacements[addr] = placeholder
-        return placeholder
+        self._numbered.add(("i", addr))
+        self.indirect_replacements[addr] = name
+        return name
+
+    def _log(self, value: int, text: str, kind: OperandKind):
+        self._line_operands.append(
+            Operand(value, text, kind, ("d", value) in self._numbered)
+        )
 
     def hex_replace_always(self, match: re.Match) -> str:
         """If a pointer value was matched, always insert a placeholder"""
         value = int(match.group(1), 16)
-        return self.replace(value)
+        text = self.replace(value)
+        self._log(value, text, OperandKind.MEMORY)
+        return text
+
+    def ambiguous_operand(self, value: int, kind: OperandKind) -> str:
+        """For a number that may be an address or a constant: an immediate,
+        or the displacement of a memory operand with a register. We only want
+        to use the placeholder if we are sure that this is an address."""
+        if value in self.constant_veto:
+            text = self.keep_number(value)
+        elif value in self.label_override or self.is_addr(value):
+            text = self.replace(value)
+        else:
+            text = self.keep_number(value)
+
+        self._log(value, text, kind)
+        return text
 
     def hex_replace_relocated(self, match: re.Match) -> str:
-        """For replacing immediate value operands. We only want to
-        use the placeholder if we are certain that this is a valid address.
-        We can check the relocation table to find out."""
-        value = int(match.group(1), 16)
-        self.tested_values.add(value)
-        if self.is_addr(value):
-            replacement = self.address_operand(value)
-            if replacement is not None:
-                return replacement
+        """For replacing immediate value operands."""
+        return self.ambiguous_operand(int(match.group(1), 16), OperandKind.IMMEDIATE)
 
-        return match.group(0)
+    def hex_replace_displacement(self, match: re.Match) -> str:
+        """For the displacement in `ptr [register + something]`. We only
+        want addresses here, otherwise we would use a placeholder for every
+        stack variable, vtable call, or this->member access."""
+        return self.ambiguous_operand(int(match.group(1), 16), OperandKind.DISPLACEMENT)
 
     def hex_replace_annotated(self, match: re.Match) -> str:
         """For replacing immediate value operands. Here we replace the value
         only if the name lookup returns something. Do not use a placeholder."""
         value = int(match.group(1), 16)
-        self.tested_values.add(value)
         if value in self.constant_veto:
-            return match.group(0)
+            text = self.keep_number(value)
+        elif value in self.label_override:
+            text = self.replace(value)
+        elif (self._inst_fixups is None or value in self._inst_fixups) and (
+            name := self.lookup(value)
+        ) is not None:
+            text = name
+        else:
+            text = self.keep_number(value)
 
-        # Ask about the exact address first, so that the lookup for the name we
-        # actually use is the last one we make.
-        names_an_entity = self.lookup(value, exact=True) is not None
-
-        placeholder = self.lookup(value)
-        if placeholder is not None:
-            if not names_an_entity:
-                self.uncertain_values.add(value)
-
-            return placeholder
-
-        return match.group(0)
+        self._log(value, text, OperandKind.IMMEDIATE)
+        return text
 
     def hex_replace_indirect(self, match: re.Match) -> str:
         """Edge case for hex_replace_always. The context of the instruction
@@ -216,6 +281,10 @@ class ParseAsm:
         # automatically resolved relative offsets to an absolute address.
         # We will have to undo this for some of the jumps or they will not match.
         inst_address, inst_size, inst_mnemonic, inst_op_str = inst
+        self._line_operands = []
+        self._inst_fixups = (
+            self.fixups(inst_address, inst_size) if self.fixups is not None else None
+        )
 
         if (
             inst_mnemonic in SINGLE_OPERAND_INSTS
@@ -227,14 +296,11 @@ class ParseAsm:
                 return (inst_mnemonic, replacement)
 
             if inst_mnemonic == "push":
-                self.tested_values.add(op_str_address)
-                if self.is_addr(op_str_address):
-                    pushed = self.address_operand(op_str_address)
-                    if pushed is not None:
-                        return (inst_mnemonic, pushed)
-
                 # To avoid falling into jump handling
-                return (inst_mnemonic, inst_op_str)
+                return (
+                    inst_mnemonic,
+                    self.ambiguous_operand(op_str_address, OperandKind.IMMEDIATE),
+                )
 
             if inst_mnemonic == "jmp":
                 # The unwind section contains JMPs to other functions.
@@ -268,7 +334,7 @@ class ParseAsm:
             # i.e. ptr [register + something]
             # Otherwise we would use a placeholder for every stack variable,
             # vtable call, or this->member access.
-            op_str = displace_replace_regex.sub(self.hex_replace_relocated, op_str)
+            op_str = displace_replace_regex.sub(self.hex_replace_displacement, op_str)
 
         # In the event of pointer comparison, only replace the immediate value
         # if it is a known address.
@@ -279,14 +345,38 @@ class ParseAsm:
 
         return (inst_mnemonic, op_str)
 
+    def _add_line(
+        self,
+        asm: AsmExcerpt,
+        addr: int | None,
+        text: str,
+        skeleton: str,
+        operands: tuple[Operand, ...] = (),
+    ):
+        asm.append((addr, text))
+        self.skeletons.append(skeleton)
+        self.operands.append(operands)
+
     def parse_asm(
         self,
         data: Buffer,
         start_addr: int,
         constant_veto: Collection[int] = (),
+        label_override: Mapping[int, str] | None = None,
+        reserve_number: Collection[int] = (),
     ) -> AsmExcerpt:
+        """Disassemble and sanitize the function.
+
+        The optional parameters carry what the comparison with the other
+        binary decided about particular values (see `pairing.py`):
+        * constant_veto:  print these as numbers, not as addresses.
+        * label_override: print these with the given label.
+        * reserve_number: print these as numbers, but count them towards the
+                          placeholder numbering as if they had been replaced."""
         self.reset()
         self.constant_veto = frozenset(constant_veto)
+        self.label_override = label_override or {}
+        self.reserve_number = frozenset(reserve_number)
         asm: AsmExcerpt = []
 
         ig = InstructGen(bytes(data), start_addr, self.is_32bit)
@@ -310,47 +400,32 @@ class ParseAsm:
                         or not self.is_32bit
                     ):
                         result = self.sanitize(inst)
+                        operands = tuple(self._line_operands)
                     else:
                         result = (inst_mnemonic, inst_op_str)
+                        operands = ()
 
                     # mnemonic + " " + op_str
-                    asm.append((inst_address, " ".join(result)))
+                    self._add_line(
+                        asm,
+                        inst_address,
+                        " ".join(result),
+                        f"{inst_mnemonic} {hex_regex.sub('#', inst_op_str)}",
+                        operands,
+                    )
             elif section.type == SectionType.ADDR_TAB:
-                asm.append((None, "Jump table:"))
+                self._add_line(asm, None, "Jump table:", "Jump table:")
                 for ofs, target in section.contents:
                     # Jumps in jump tables are absolute, which can lead to false positives
                     # when the function does not have the same address in orig and recomp.
                     # Therefore, we compute where the jump will go relative to the start of the function.
                     target_relative_to_function_start = target - start_addr
-                    asm.append(
-                        (ofs, f"start + 0x{(target_relative_to_function_start):x}")
-                    )
+                    text = f"start + 0x{(target_relative_to_function_start):x}"
+                    self._add_line(asm, ofs, text, text)
 
             elif section.type == SectionType.DATA_TAB:
-                asm.append((None, "Data table:"))
+                self._add_line(asm, None, "Data table:", "Data table:")
                 for ofs, b in section.contents:
-                    asm.append((ofs, hex(b)))
+                    self._add_line(asm, ofs, hex(b), hex(b))
 
         return asm
-
-
-def shared_constants(orig: "ParseAsm", recomp: "ParseAsm") -> frozenset[int]:
-    """The values that both binaries use as a bare number, where at least one
-    of them took the number for an address without being able to name what it
-    starts.
-
-    Two matched variables do not live at the same address: the two images are
-    laid out independently, so the orig code and the recomp code hold different
-    numbers for the same variable and we rely on naming them to line the two
-    sides up. A number that is *identical* in both is therefore not an address
-    but a constant from the source, and naming it on one side only is what
-    makes an otherwise perfect function fall short of 100%.
-
-    Leaving such a value alone is safe either way: if it really were the same
-    address in both images, the two sides would still read the same.
-    """
-    shared = orig.tested_values & recomp.tested_values
-    if not shared:
-        return frozenset()
-
-    return frozenset(shared & (orig.uncertain_values | recomp.uncertain_values))

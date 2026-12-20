@@ -1,12 +1,14 @@
 from dataclasses import dataclass, field
 from functools import cache
+import bisect
 import struct
 from itertools import pairwise
 from typing import Callable, Iterator
 from reccmp.compare.lines import LinesDb
 from reccmp.compare.pinned_sequences import SequenceMatcherWithPins
 from reccmp.compare.asm.fixes import assert_fixup, find_effective_match
-from reccmp.compare.asm.parse import AsmExcerpt, ParseAsm, shared_constants
+from reccmp.compare.asm.pairing import Reconciliation, reconcile
+from reccmp.compare.asm.parse import AsmExcerpt, FixupLookupProtocol, ParseAsm
 from reccmp.compare.asm.call_wrappers import (
     ignore_call_targets,
     numbers_in_name,
@@ -22,8 +24,9 @@ from reccmp.compare.asm.locals import FunctionLocals, annotate_locals
 from reccmp.compare.asm.security_cookie import ignore_security_cookie
 from reccmp.compare.asm.replacement import (
     create_name_lookup,
+    offset_label,
 )
-from reccmp.compare.db import EntityDb, ReccmpMatch
+from reccmp.compare.db import EntityDb, ReccmpEntity, ReccmpMatch
 from reccmp.compare.diff import EntityCompareResult, RawDiffOutput
 from reccmp.compare.event import ReccmpEvent, ReccmpReportProtocol
 from reccmp.cvdump.types import CvdumpTypesParser
@@ -62,6 +65,43 @@ def create_valid_addr_lookup(
         return db.intersects(image_id, addr)
 
     return lookup
+
+
+def create_fixup_lookup(bin_file: Image) -> FixupLookupProtocol | None:
+    """Function generator for the addresses held by an instruction according to
+    the relocation table of the image. Returns None if the image has none:
+    an executable linked with /FIXED, for example."""
+    if not isinstance(bin_file, PEImage):
+        return None
+
+    sites = sorted(bin_file.relocations)
+    if not sites:
+        return None
+
+    def lookup(addr: int, size: int) -> frozenset[int]:
+        # A fixup patches four bytes, all of which lie inside the instruction.
+        i = bisect.bisect_left(sites, addr)
+        j = bisect.bisect_right(sites, addr + size - 4)
+        values = set()
+        for site in sites[i:j]:
+            try:
+                (value,) = struct.unpack("<L", bin_file.read(site, 4))
+            except (InvalidVirtualAddressError, InvalidVirtualReadError):
+                continue
+            values.add(value)
+
+        return frozenset(values)
+
+    return lookup
+
+
+# How many entities either side of an address to try as the base of an
+# interior pointer, and how far outside of that entity the pointer may lie.
+INTERIOR_POINTER_NEIGHBOURS = 8
+INTERIOR_POINTER_SLACK = 0x1000
+
+# Entities whose name is their contents.
+NAMED_BY_VALUE = (EntityType.STRING, EntityType.WIDECHAR, EntityType.FLOAT)
 
 
 def create_bin_lookup(bin_file: Image) -> Callable[[int], int | None]:
@@ -122,6 +162,8 @@ class FunctionComparator:
     the recomp address of the function. Used to name them in the diff output."""
     callee_memo: dict[int, CalleeInfo] = field(default_factory=dict)
     """The calling convention of each original function called, for `semantic_match`."""
+    _orig_operand_values: set[int] = field(default_factory=set)
+    """The numbers in the orig function being compared, see `_common_label`."""
 
     def __post_init__(self):
         self.orig_sanitize = ParseAsm(
@@ -133,6 +175,7 @@ class FunctionComparator:
                 self.types.get_name_for_offset,
             ),
             is_32bit=self.is_32bit,
+            fixups=create_fixup_lookup(self.orig_bin),
         )
         self.recomp_sanitize = ParseAsm(
             addr_test=create_valid_addr_lookup(
@@ -145,6 +188,152 @@ class FunctionComparator:
                 self.types.get_name_for_offset,
             ),
             is_32bit=self.is_32bit,
+            fixups=create_fixup_lookup(self.recomp_bin),
+        )
+
+    def _entity_at(
+        self, img: ImageId, addr: int, exact: bool = True
+    ) -> ReccmpEntity | None:
+        """The entity that starts at the address or, if not exact, the one
+        that contains it."""
+        entity = self.db.get(img, addr, exact=exact)
+        if entity is None or entity.entity_type == EntityType.LINE:
+            return None
+
+        base = entity.addr(img)
+        if base is None or (addr != base and addr - base >= entity.any_size(img)):
+            return None
+
+        return entity
+
+    def _unshared_name(self, orig_value: int, recomp_value: int) -> str | None:
+        """A name that only one side has for the address, if it has one:
+        an entity the database knows in that image alone."""
+        for img, value, exact in (
+            (ImageId.RECOMP, recomp_value, True),
+            (ImageId.ORIG, orig_value, True),
+            (ImageId.RECOMP, recomp_value, False),
+            (ImageId.ORIG, orig_value, False),
+        ):
+            entity = self._entity_at(img, value, exact=exact)
+            if entity is None or entity.matched:
+                continue
+
+            sanitize = (
+                self.recomp_sanitize if img == ImageId.RECOMP else self.orig_sanitize
+            )
+            if (name := sanitize.lookup(value, exact=exact)) is not None:
+                return name
+
+        return None
+
+    def _common_label(self, orig_value: int, recomp_value: int) -> str | None:
+        """A label for two addresses used in the same place, if the evidence
+        says they are the same thing, or None.
+
+        For two different addresses, the evidence is that both are the same
+        offset from one matched entity near them. This is how a pointer one
+        past the end of an array, or before its start, gets the same name on
+        both sides. Each side on its own would name it after whatever variable
+        follows or precedes the array in that image, and those differ.
+
+        For the same address on both sides there is nothing to establish; we
+        only look for a better text for it than the number."""
+        if orig_value == recomp_value:
+            for img in (ImageId.RECOMP, ImageId.ORIG):
+                entity = self._entity_at(img, orig_value)
+                if entity is not None and not entity.matched:
+                    return entity.match_name()
+            return None
+
+        # What each side's database says the address is.
+        known = [
+            (value, entity)
+            for img, value in (
+                (ImageId.ORIG, orig_value),
+                (ImageId.RECOMP, recomp_value),
+            )
+            if (entity := self._entity_at(img, value, exact=False)) is not None
+            and entity.matched
+        ]
+        # A string or a float is what its contents say. Nobody takes the
+        # address past the end of one, so a different one on the other side
+        # is a real difference.
+        if any(
+            entity.entity_type in NAMED_BY_VALUE
+            and value in (entity.orig_addr, entity.recomp_addr)
+            for value, entity in known
+        ):
+            return None
+
+        candidates: list[tuple[tuple[int, int], ReccmpEntity, int]] = []
+        for entity in self.db.neighbours(
+            ImageId.ORIG, orig_value, INTERIOR_POINTER_NEIGHBOURS
+        ):
+            if (
+                entity.entity_type == EntityType.LINE
+                or entity.orig_addr is None
+                or entity.recomp_addr is None
+            ):
+                continue
+
+            offset = orig_value - entity.orig_addr
+            if entity.recomp_addr + offset != recomp_value:
+                continue
+
+            size = max(entity.any_size(ImageId.ORIG), entity.any_size(ImageId.RECOMP))
+            if not -INTERIOR_POINTER_SLACK <= offset < size + INTERIOR_POINTER_SLACK:
+                continue
+
+            # If either side's database says the address belongs to another
+            # matched entity, the code may well mean that one, and the equal
+            # offsets may be a coincidence of similar layouts. Then only take
+            # the address as one past the end (or before the start) of this
+            # entity if the function also uses the entity itself, as a loop
+            # over an array does.
+            key = (entity.orig_addr, entity.recomp_addr)
+            if any((k.orig_addr, k.recomp_addr) != key for _, k in known) and not any(
+                entity.orig_addr <= value < entity.orig_addr + size
+                for value in self._orig_operand_values
+            ):
+                continue
+
+            # Prefer an entity that contains the address, then the nearest.
+            rank = (0 if 0 <= offset < size else 1, abs(offset))
+            candidates.append((rank, entity, offset))
+
+        if not candidates:
+            return None
+
+        _, entity, offset = min(candidates, key=lambda candidate: candidate[0])
+        if offset != 0:
+            # The two addresses are the same thing. If one side knows that
+            # thing by a name the other side lacks, use it: `_iob` reads
+            # better than `__getvalueindex+300`.
+            if (name := self._unshared_name(orig_value, recomp_value)) is not None:
+                return name
+
+        return offset_label(
+            entity, offset, ImageId.ORIG, self.types.get_name_for_offset
+        )
+
+    def _names_different_entities(self, value: int) -> bool:
+        """Does a value used in the same place on both sides stand for two
+        different things? Only if each side knows it as the exact start of an
+        entity and the two are not the same entity. Anything less is weaker
+        than the evidence that the code holds the same number on both sides:
+        the two images are laid out independently, so a reference to the same
+        thing would differ."""
+        orig = self.db.get(ImageId.ORIG, value, exact=True)
+        recomp = self.db.get(ImageId.RECOMP, value, exact=True)
+        if orig is None or recomp is None:
+            return False
+
+        if EntityType.LINE in (orig.entity_type, recomp.entity_type):
+            return False
+
+        return (orig.matched and orig.recomp_addr != value) or (
+            recomp.matched and recomp.orig_addr != value
         )
 
     def _read_orig(self, addr: int, size: int) -> bytes | None:
@@ -247,17 +436,37 @@ class FunctionComparator:
         orig_combined = self.orig_sanitize.parse_asm(orig_raw, match.orig_addr)
         recomp_combined = self.recomp_sanitize.parse_asm(recomp_raw, match.recomp_addr)
 
-        # A number that is the same on both sides is a constant from the source,
-        # not an address, however much it looks like one. Read the function
-        # again with those values left alone. Only the rare function that has
-        # one pays for the second pass.
-        veto = shared_constants(self.orig_sanitize, self.recomp_sanitize)
-        if veto:
+        # Each side decided on its own whether a number is an address and what
+        # to call it. Where the two disagree about the numbers in the same
+        # place, settle it by comparing them (see pairing.py) and read both
+        # functions again. Only a function with such a disagreement pays for it.
+        if [text for _, text in orig_combined] != [text for _, text in recomp_combined]:
+            self._orig_operand_values = {
+                op.value for ops in self.orig_sanitize.operands for op in ops
+            }
+            orig_fix, recomp_fix = reconcile(
+                self.orig_sanitize,
+                self.recomp_sanitize,
+                self._common_label,
+                self._names_different_entities,
+            )
+        else:
+            orig_fix, recomp_fix = Reconciliation(), Reconciliation()
+
+        if orig_fix or recomp_fix:
             orig_combined = self.orig_sanitize.parse_asm(
-                orig_raw, match.orig_addr, constant_veto=veto
+                orig_raw,
+                match.orig_addr,
+                constant_veto=orig_fix.constant_veto,
+                label_override=orig_fix.label_override,
+                reserve_number=orig_fix.reserve_number,
             )
             recomp_combined = self.recomp_sanitize.parse_asm(
-                recomp_raw, match.recomp_addr, constant_veto=veto
+                recomp_raw,
+                match.recomp_addr,
+                constant_veto=recomp_fix.constant_veto,
+                label_override=recomp_fix.label_override,
+                reserve_number=recomp_fix.reserve_number,
             )
 
         # Check for assert calls only if we expect to find them

@@ -15,6 +15,29 @@ class NameReplacementProtocol(Protocol):
     ) -> str | None: ...
 
 
+def offset_label(
+    entity: ReccmpEntity,
+    offset: int,
+    image_id: ImageId,
+    offset_name: Callable[[CvdumpTypeKey, int], str],
+) -> str | None:
+    """Name an address as an offset from the given entity. Unlike the name
+    lookup below, the offset may lie outside of the entity: one past the end
+    of an array, or before its start, as in `array[i - 1]`."""
+    if offset == 0:
+        return entity.match_name()
+
+    if 0 < offset < entity.any_size(image_id) and entity.entity_type in (
+        EntityType.DATA,
+        EntityType.OFFSET,
+    ):
+        type_key = entity.get("data_type")
+        if type_key:
+            return entity.match_name(offset_name(CvdumpTypeKey(type_key), offset))
+
+    return entity.match_name(f"+{offset}" if offset > 0 else f"-{-offset}")
+
+
 def create_name_lookup(
     db: EntityDb,
     image_id: ImageId,
