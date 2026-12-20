@@ -14,7 +14,8 @@ one struct claims some 500 KB of the original address space.
 
 from unittest.mock import Mock
 import pytest
-from reccmp.compare.asm.parse import ParseAsm, shared_constants
+from reccmp.compare.asm.pairing import reconcile
+from reccmp.compare.asm.parse import ParseAsm
 from reccmp.compare.asm.replacement import create_name_lookup
 from reccmp.compare.db import EntityDb
 from reccmp.compare.event import ReccmpReportProtocol
@@ -223,7 +224,15 @@ def parser(db: EntityDb, image_id: ImageId) -> ParseAsm:
     )
 
 
-def test_shared_constants_needs_an_uncertain_value():
+def no_label(_orig: int, _recomp: int) -> str | None:
+    return None
+
+
+def not_different(_value: int) -> bool:
+    return False
+
+
+def test_reconcile_leaves_agreeing_names_alone():
     """A value both sides agree is the start of a named entity is not called a
     constant: they are naming the same thing, and the name is the better text
     for it."""
@@ -240,13 +249,13 @@ def test_shared_constants_needs_an_uncertain_value():
     orig.parse_asm(code, 0x401000)
     recomp.parse_asm(code, 0x402000)
 
-    assert 0x5000 in orig.tested_values & recomp.tested_values
-    assert shared_constants(orig, recomp) == frozenset()
+    orig_fix, recomp_fix = reconcile(orig, recomp, no_label, not_different)
+    assert not orig_fix and not recomp_fix
 
 
-def test_shared_constants_finds_the_uncertain_value():
-    """An interior address on one side and a plain number on the other is the
-    case we are after."""
+def test_reconcile_finds_the_constant():
+    """An interior address on one side and a plain number on the other, in
+    the same place, is the case we are after."""
     db = EntityDb()
     with db.batch() as batch:
         batch.set(ImageId.ORIG, 0x5000, type=EntityType.DATA, name="g_big", size=0x1000)
@@ -257,7 +266,9 @@ def test_shared_constants_finds_the_uncertain_value():
     orig.parse_asm(code, 0x401000)
     recomp.parse_asm(code, 0x402000)
 
-    assert shared_constants(orig, recomp) == frozenset({0x5800})
+    orig_fix, recomp_fix = reconcile(orig, recomp, no_label, not_different)
+    assert orig_fix.constant_veto == {0x5800}
+    assert recomp_fix.constant_veto == {0x5800}
     # Parsing again with the veto leaves the number alone.
     assert orig.parse_asm(code, 0x401000, constant_veto={0x5800}) == [
         (0x401000, "push 0x5800"),

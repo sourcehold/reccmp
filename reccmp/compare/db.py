@@ -438,6 +438,15 @@ class EntityDb:
 
         return addrs[i - 1]
 
+    def neighbours(self, img: ImageId, addr: int, count: int) -> list[ReccmpEntity]:
+        """Up to `count` entities at or before the given address, and up to
+        `count` after it, in address order."""
+        assert img in (ImageId.ORIG, ImageId.RECOMP), "Invalid image id"
+        addrs = self._addr_order[img]
+        i = bisect.bisect_right(addrs, addr)
+        entities = self._entities[img]
+        return [entities[a] for a in addrs[max(0, i - count) : i + count]]
+
     def get(
         self, img: ImageId, addr: int, *, exact: bool = True
     ) -> ReccmpEntity | None:
