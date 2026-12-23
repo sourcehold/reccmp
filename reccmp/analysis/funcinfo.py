@@ -11,11 +11,41 @@ from reccmp.formats import PEImage
 # - 0x19930520: up to VC6
 # - 0x19930521: VC7.x(2002-2003)
 # - 0x19930522: VC8 (2005)
-FUNCINFO_MAGIC_RE = re.compile(rb"\x20\x05\x93\x19", flags=re.S)
+FUNCINFO_MAGIC_RE = re.compile(rb"[\x20-\x22]\x05\x93\x19", flags=re.S)
 
 
 # Match `mov eax, ____` instructions followed by jmp opcode. `B8 .... E9`
 MOV_EAX_RE = re.compile(rb"(?=\xb8(.{4})\xe9)", flags=re.S)
+
+# A function with a guarded buffer (/GS) gets a handler that checks the security cookie(s)
+# before it loads the FuncInfo address:
+#   mov edx, [esp + 8]
+#   lea eax, [edx + <frame offset>]
+#   mov ecx, [edx + <cookie offset>]
+#   xor ecx, eax
+#   call __security_check_cookie
+#   (add eax, <n>; mov ecx, [edx + <cookie offset>]; xor ecx, eax; call ...)   second cookie, if any
+#   mov eax, <FuncInfo>
+#   jmp ___CxxFrameHandler
+# The handler's address, the one the function pushes, is that of the first instruction.
+_COOKIE_LOAD = rb"\x8b(?:\x4a.|\x8a.{4})\x33\xc8\xe8.{4}"
+COOKIE_CHECK_RE = re.compile(
+    rb"\x8b\x54\x24\x08\x8d(?:\x42.|\x82.{4})"
+    + _COOKIE_LOAD
+    + rb"(?:(?:\x83\xc0.|\x05.{4})"
+    + _COOKIE_LOAD
+    + rb")?\Z",
+    flags=re.S,
+)
+# 4 + 6 + 13 + (5 + 13)
+COOKIE_CHECK_MAX_SIZE = 41
+
+
+def cookie_check_size(preceding: bytes) -> int:
+    """Size of the security cookie check that ends the given bytes, the ones in front of
+    a handler's `mov eax, <FuncInfo>`. Zero if they do not end with one."""
+    match = COOKIE_CHECK_RE.search(preceding)
+    return len(preceding) - match.start() if match else 0
 
 
 class UnwindMapEntry(NamedTuple):
@@ -84,5 +114,10 @@ def find_eh_handlers(image: PEImage) -> Iterator[tuple[int, FuncInfo]]:
         ):
             # If the address in the MOV EAX is one of our FuncInfo addresses
             if (funcinfo := bytes_to_addr.get(funcinfo_bytes)) is not None:
+                # The handler starts at the security cookie check, if it has one.
+                ofs = handler_addr - region.addr
+                handler_addr -= cookie_check_size(
+                    bytes(region.data[max(0, ofs - COOKIE_CHECK_MAX_SIZE) : ofs])
+                )
                 # Return the EH handler address and the referenced FuncInfo struct
                 yield (handler_addr, funcinfo)
